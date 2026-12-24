@@ -1,11 +1,16 @@
 <Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Fika sync for Mortar. Built and packed by ..\Mortar.csproj. -->
+
   <PropertyGroup>
-    <Version>1.1.1</Version>
-    <OutputPath>..\bin\$(Configuration)\</OutputPath>
-    <PackageId>Mortar.Fika</PackageId>
+    <AssemblyName>Mortar.Fika</AssemblyName>
+    <RootNamespace>Mortar.Fika</RootNamespace>
+    <Description>Mortar Fika Sync</Description>
   </PropertyGroup>
+
   <ItemGroup>
-    <ProjectReference Include="..\Mortar.csproj" />
-    <Reference Include="Fika.Core"><HintPath>$(GameRoot)\BepInEx\plugins\Fika\Fika.Core.dll</HintPath><Private>false</Private></Reference>
+    <ProjectReference Include="..\Mortar.csproj" Private="false" />
+    <Reference Include="$(FikaCore)" Private="false" />
   </ItemGroup>
+
 </Project>

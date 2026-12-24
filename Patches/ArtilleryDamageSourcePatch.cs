@@ -3,7 +3,7 @@ using CommonAssets.Scripts.ArtilleryShelling;
 using CommonAssets.Scripts.ArtilleryShelling.Client;
 using EFT.Ballistics;
 using HarmonyLib;
-using SPT.Reflection.Patching;
+using SPTushonka.Reflection.Patching;
 
 namespace Mortar.Patches
 {
@@ -15,10 +15,10 @@ namespace Mortar.Patches
         }
 
         [PatchPostfix]
-        private static void Postfix(ref DamageInfo __result, ArtilleryProjectileExplosiveItem ____explosiveItem)
+        private static void Postfix(ArtilleryProjectileServer __instance, ref DamageInfo __result)
         {
             if (CoopSupport.Enabled)
-                __result.SourceId = FragmentAmmoPatch.ResolveTemplate(____explosiveItem.FragmentType);
+                __result.SourceId = FragmentAmmoPatch.ResolveTemplate(__instance._explosiveItem.FragmentType);
         }
     }
 
@@ -30,10 +30,10 @@ namespace Mortar.Patches
         }
 
         [PatchPostfix]
-        private static void Postfix(ref DamageInfo __result, ArtilleryProjectileExplosiveItem ____explosiveItem)
+        private static void Postfix(ArtilleryProjectileClient __instance, ref DamageInfo __result)
         {
             if (CoopSupport.Enabled)
-                __result.SourceId = FragmentAmmoPatch.ResolveTemplate(____explosiveItem.FragmentType);
+                __result.SourceId = FragmentAmmoPatch.ResolveTemplate(__instance._explosiveItem.FragmentType);
         }
     }
 }

@@ -1,13 +1,50 @@
 <Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
-    <AssemblyVersion>1.0.0</AssemblyVersion>
-    <FileVersion>$(AssemblyVersion)</FileVersion>
-    <Version>$(AssemblyVersion)</Version>
+    <AssemblyName>Mortar</AssemblyName>
+    <RootNamespace>Mortar</RootNamespace>
+    <Description>Mortar Strikes</Description>
   </PropertyGroup>
+
   <ItemGroup>
-    <Compile Remove="FikaAddon\**\*.cs" />
-  </ItemGroup>
-  <ItemGroup>
+    <Compile Remove="FikaAddon\**" />
+    <None Remove="FikaAddon\**" />
+    <EmbeddedResource Remove="FikaAddon\**" />
     <EmbeddedResource Include="Resources\**\*" />
   </ItemGroup>
+
+  <ItemGroup>
+    <!-- Decodes the siren MP3s. Shipped next to the plugin. -->
+    <PackageReference Include="NLayer" Version="1.16.0" GeneratePathProperty="true" />
+  </ItemGroup>
+
+  <!-- The addon references this project, so it can only be built after it. -->
+  <Target Name="BuildFikaAddon" AfterTargets="Build">
+    <MSBuild Projects="FikaAddon\Mortar.Fika.csproj" Targets="Restore" Properties="Configuration=$(Configuration);MSBuildRestoreSessionId=$([System.Guid]::NewGuid())" />
+    <MSBuild Projects="FikaAddon\Mortar.Fika.csproj" Targets="Build" Properties="Configuration=$(Configuration);BuildProjectReferences=false">
+      <Output TaskParameter="TargetOutputs" ItemName="FikaAddonAssembly" />
+    </MSBuild>
+  </Target>
+
+  <!-- Every build packs Mortar.zip next to this file. It extracts into the SPT folder. -->
+  <Target Name="PackageZip" AfterTargets="BuildFikaAddon">
+    <ItemGroup>
+      <PluginFile Include="$(TargetPath);@(FikaAddonAssembly);$(PkgNLayer)\lib\netstandard2.0\NLayer.dll;$(MSBuildProjectDirectory)\LICENSE.md;$(MSBuildProjectDirectory)\LICENSE-NLayer.md" />
+    </ItemGroup>
+    <PropertyGroup>
+      <ZipStagingDir>$(MSBuildProjectDirectory)\$(IntermediateOutputPath)zip-staging\</ZipStagingDir>
+      <ZipInternalPath>BepInEx\plugins\$(AssemblyName)</ZipInternalPath>
+      <ZipOutputFile>$(MSBuildProjectDirectory)\$(AssemblyName).zip</ZipOutputFile>
+    </PropertyGroup>
+    <RemoveDir Directories="$(ZipStagingDir)" />
+    <Copy SourceFiles="@(PluginFile)" DestinationFolder="$(ZipStagingDir)$(ZipInternalPath)" />
+    <ZipDirectory SourceDirectory="$(ZipStagingDir)" DestinationFile="$(ZipOutputFile)" Overwrite="true" />
+    <RemoveDir Directories="$(ZipStagingDir)" />
+    <Message Importance="high" Text="Packaged $(ZipOutputFile) (inside zip: $(ZipInternalPath))" />
+  </Target>
+
+  <Target Name="DeployToGame" AfterTargets="PackageZip" Condition="'$(DeployToGame)' == 'true'">
+    <Copy SourceFiles="@(PluginFile)" DestinationFolder="$(TarkovDir)\BepInEx\plugins\$(AssemblyName)" />
+    <Message Importance="high" Text="Deployed to $(TarkovDir)\BepInEx\plugins\$(AssemblyName)" />
+  </Target>
+
 </Project>

@@ -1,20 +1,35 @@
 <Project>
   <PropertyGroup>
-    <TargetFramework>netstandard2.1</TargetFramework>
+    <TargetFramework>net10.0</TargetFramework>
+    <Version>2.0.0</Version>
     <LangVersion>latest</LangVersion>
     <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
     <Deterministic>true</Deterministic>
-    <GameRoot Condition="'$(GameRoot)' == ''">D:\401SPT</GameRoot>
-    <Managed>$(GameRoot)\EscapeFromTarkov_Data\Managed</Managed>
+    <DebugType>embedded</DebugType>
+    <GenerateDependencyFile>false</GenerateDependencyFile>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
   </PropertyGroup>
+
+  <PropertyGroup>
+    <TarkovDir Condition="'$(TarkovDir)' == ''">$(MSBuildThisFileDirectory)..\..\SPT 5</TarkovDir>
+    <DeployToGame Condition="'$(DeployToGame)' == ''">false</DeployToGame>
+    <BepInExCore>$(TarkovDir)\BepInEx\core</BepInExCore>
+    <Interop>$(TarkovDir)\BepInEx\interop</Interop>
+    <SptPlugins>$(TarkovDir)\BepInEx\plugins\sptushonka</SptPlugins>
+    <FikaCore>$(TarkovDir)\BepInEx\plugins\Fika\Fika.Core.dll</FikaCore>
+  </PropertyGroup>
+
   <ItemGroup>
-    <Reference Include="Assembly-CSharp"><HintPath>$(Managed)\Assembly-CSharp.dll</HintPath><Private>false</Private></Reference>
-    <Reference Include="BepInEx"><HintPath>$(GameRoot)\BepInEx\core\BepInEx.dll</HintPath><Private>false</Private></Reference>
-    <Reference Include="0Harmony"><HintPath>$(GameRoot)\BepInEx\core\0Harmony.dll</HintPath><Private>false</Private></Reference>
-    <Reference Include="spt-reflection"><HintPath>$(GameRoot)\BepInEx\plugins\spt\spt-reflection.dll</HintPath><Private>false</Private></Reference>
-    <Reference Include="spt-common"><HintPath>$(GameRoot)\BepInEx\plugins\spt\spt-common.dll</HintPath><Private>false</Private></Reference>
-    <Reference Include="$(Managed)\UnityEngine.dll;$(Managed)\UnityEngine.*Module.dll;$(Managed)\UnityEngine.UI.dll;$(Managed)\Unity.TextMeshPro.dll;$(Managed)\Comfort.dll;$(Managed)\Comfort.Unity.dll;$(Managed)\Assembly-CSharp-firstpass.dll;$(Managed)\CommonExtensions.dll;$(Managed)\AnimationSystem.Types.dll;$(Managed)\ItemComponent.Types.dll;$(Managed)\ItemTemplate.Types.dll;$(Managed)\DissonanceVoip.dll;$(Managed)\Newtonsoft.Json.dll">
-      <Private>false</Private>
-    </Reference>
+    <Reference Include="$(BepInExCore)\BepInEx.Core.dll" Private="false" />
+    <Reference Include="$(BepInExCore)\BepInEx.Unity.Common.dll" Private="false" />
+    <Reference Include="$(BepInExCore)\BepInEx.Unity.IL2CPP.dll" Private="false" />
+    <Reference Include="$(BepInExCore)\0Harmony.dll" Private="false" />
+    <Reference Include="$(BepInExCore)\Il2CppInterop.Runtime.dll" Private="false" />
+    <Reference Include="$(BepInExCore)\Il2CppInterop.Common.dll" Private="false" />
+    <Reference Include="$(BepInExCore)\SemanticVersioning.dll" Private="false" />
+    <Reference Include="$(SptPlugins)\SPTushonka.Reflection.dll" Private="false" />
+    <!-- Game types inherit across many interop assemblies, so all of them are referenced. -->
+    <Reference Include="$(Interop)\*.dll" Private="false" />
   </ItemGroup>
 </Project>

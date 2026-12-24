@@ -1,6 +1,6 @@
 using System.Reflection;
 using HarmonyLib;
-using SPT.Reflection.Patching;
+using SPTushonka.Reflection.Patching;
 
 namespace Mortar.Patches
 {
@@ -8,14 +8,18 @@ namespace Mortar.Patches
     {
         protected override MethodBase GetTargetMethod()
         {
+            // AddNotifyShellingZOneToQueue is inlined for planned shelling, so this watches the queue it fills
             return AccessTools.Method(typeof(ArtilleryShellingControllerServer),
-                nameof(ArtilleryShellingControllerServer.AddNotifyShellingZOneToQueue));
+                nameof(ArtilleryShellingControllerServer.NotifyShellingZoneProcess));
         }
 
-        [PatchPostfix]
-        private static void Postfix()
+        [PatchPrefix]
+        private static void Prefix(ArtilleryShellingControllerServer __instance)
         {
-            MapSiren.Trigger();
+            if (__instance._notifyZoneShellingMessagesQueue.Count > 0)
+            {
+                MapSiren.Trigger();
+            }
         }
     }
 }

@@ -1,11 +1,13 @@
-using System.Collections.Generic;
+using System.Linq;
 using System.Reflection;
 using CommonAssets.Scripts.ArtilleryShelling.Client;
 using EFT;
 using EFT.Communications;
 using EFT.GlobalEvents;
+using EFT.GlobalEvents.ArtilleryShellingEcents;
 using HarmonyLib;
-using SPT.Reflection.Patching;
+using SPTushonka.Reflection.Patching;
+using UnityEngine;
 
 namespace Mortar.Patches
 {
@@ -16,13 +18,16 @@ namespace Mortar.Patches
     {
         protected override MethodBase GetTargetMethod()
         {
-            return AccessTools.Method(typeof(ArtilleryAlarmLogic), nameof(ArtilleryAlarmLogic.ShowNotifyMessage));
+            // ShowNotifyMessage itself is inlined into this
+            return AccessTools.Method(typeof(ArtilleryAlarmLogic), nameof(ArtilleryAlarmLogic.NotifyProcess));
         }
 
         [PatchPrefix]
-        private static bool Prefix()
+        private static bool Prefix(ArtilleryAlarmLogic __instance)
         {
-            if (!CoopSupport.Enabled)
+            // The game shows a queued message once it has waited this long
+            if (!CoopSupport.Enabled || __instance._notifyMessageQueue.Count == 0 ||
+                __instance._elapseNotifyTime + Time.deltaTime < ArtilleryAlarmLogic.SHELLING_NOTIFY_HOLD_TIME)
             {
                 return true;
             }
@@ -35,18 +40,19 @@ namespace Mortar.Patches
                 MapSiren.Trigger();
             }
 
-            // Suppress both the custom and the vanilla notification
-            if (!Plugin.EnableWarningText.Value)
-            {
-                return false;
-            }
-
-            if (string.IsNullOrEmpty(Plugin.CustomWarningText.Value))
+            if (Plugin.EnableWarningText.Value && string.IsNullOrEmpty(Plugin.CustomWarningText.Value))
             {
                 return true;
             }
 
-            NotificationManager.DisplayMessageNotification(Plugin.CustomWarningText.Value);
+            // Take the message out in place of the game, so that its own notification stays away
+            __instance._notifyMessageQueue.Dequeue();
+            __instance._elapseNotifyTime = 0f;
+
+            if (Plugin.EnableWarningText.Value && !CoopSupport.IsHeadless)
+            {
+                NotificationManager.DisplayMessageNotification(Plugin.CustomWarningText.Value);
+            }
 
             return false;
         }
@@ -65,6 +71,12 @@ namespace Mortar.Patches
         [PatchPrefix]
         private static bool Prefix(NotifyEvent notifyEvent)
         {
+            // The game's own handler throws without a local player
+            if (GamePlayerOwner.MyPlayer == null)
+            {
+                return false;
+            }
+
             if (!Plugin.Enable.Value || notifyEvent == null)
             {
                 return true;
@@ -75,12 +87,7 @@ namespace Mortar.Patches
                 return true;
             }
 
-            if (GamePlayerOwner.MyPlayer == null)
-            {
-                return false;
-            }
-
-            if (!notifyEvent.ReceiverId.Equals(GamePlayerOwner.MyPlayer.PlayerId))
+            if (notifyEvent.ReceiverId != GamePlayerOwner.MyPlayer.RaidId)
             {
                 return true;
             }
@@ -103,42 +110,28 @@ namespace Mortar.Patches
     {
         protected override MethodBase GetTargetMethod()
         {
+            // ReceiveShellingNotificationToPlayers itself is inlined into this
             return AccessTools.Method(typeof(ArtilleryAlarmLogic),
-                nameof(ArtilleryAlarmLogic.ReceiveShellingNotificationToPlayers));
+                nameof(ArtilleryAlarmLogic.OnReceiveShellingNotify));
         }
 
         [PatchPrefix]
-        private static bool Prefix(ref int[] playersToNotify)
+        private static bool Prefix(ArtilleryAlarmLogic __instance, ShellingNotifyEvent notifyEvent)
         {
+            // The game's own handler throws without a local player or a player list
             Player myPlayer = GamePlayerOwner.MyPlayer;
-            if (myPlayer == null)
+            if (myPlayer == null || notifyEvent == null)
             {
                 return false;
             }
 
-            if (!CoopSupport.Enabled || !CoopSupport.WarnEveryone)
+            bool listed = notifyEvent.PlayersIDs != null && notifyEvent.PlayersIDs.Contains(myPlayer.RaidId);
+            if (listed || (CoopSupport.Enabled && CoopSupport.WarnEveryone))
             {
-                return true;
+                __instance._notifyMessageQueue.Enqueue(notifyEvent.ZoneId);
             }
 
-            int myId = myPlayer.PlayerId;
-
-            if (playersToNotify != null)
-            {
-                for (int i = 0; i < playersToNotify.Length; i++)
-                {
-                    if (playersToNotify[i] == myId)
-                    {
-                        return true;
-                    }
-                }
-            }
-
-            List<int> receivers = playersToNotify != null ? new List<int>(playersToNotify) : new List<int>();
-            receivers.Add(myId);
-            playersToNotify = receivers.ToArray();
-
-            return true;
+            return false;
         }
     }
 
@@ -163,7 +156,7 @@ namespace Mortar.Patches
             }
 
             Player myPlayer = GamePlayerOwner.MyPlayer;
-            if (myPlayer != null && myPlayer.PlayerId == player.PlayerId)
+            if (myPlayer != null && myPlayer.RaidId == player.RaidId)
             {
                 __result = true;
 

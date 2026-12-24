@@ -5,7 +5,7 @@ using Comfort.Common;
 using EFT;
 using EFT.InventoryLogic;
 using HarmonyLib;
-using SPT.Reflection.Patching;
+using SPTushonka.Reflection.Patching;
 
 namespace Mortar.Patches
 {
@@ -35,8 +35,8 @@ namespace Mortar.Patches
             }
 
             ItemFactory factory = Singleton<ItemFactory>.Instance;
-            return factory != null && factory.ItemTemplates.TryGetValue(candidate, out ItemTemplate template) &&
-                   template is AmmoTemplate ammo && ammo.PenetrationPower > 0
+            return factory != null && factory.ItemTemplates.ContainsKey(candidate) &&
+                   factory.ItemTemplates[candidate] is AmmoTemplate ammo && ammo.PenetrationPower > 0
                 ? candidate
                 : DefaultTemplate;
         }

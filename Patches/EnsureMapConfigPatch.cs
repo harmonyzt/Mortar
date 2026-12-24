@@ -5,7 +5,7 @@ using CommonAssets.Scripts.ArtilleryShelling;
 using Comfort.Common;
 using EFT;
 using HarmonyLib;
-using SPT.Reflection.Patching;
+using SPTushonka.Reflection.Patching;
 
 namespace Mortar.Patches
 {
@@ -18,8 +18,8 @@ namespace Mortar.Patches
         };
 
         private static bool _loggedExplosionOverride;
-        private static GlobalConfiguration.ArtilleryShellingGlobalSettings _settingsOwner;
-        private static GlobalConfiguration.ArtilleryProjectileExplosionParams _originalExplosion;
+        private static ArtilleryShellingGlobalSettings _settingsOwner;
+        private static ArtilleryProjectileExplosionParams _originalExplosion;
         private static int _originalMaxStrikes;
 
         private static readonly Dictionary<string, ArtilleryShellingMapConfiguration> OriginalMaps =
@@ -27,25 +27,11 @@ namespace Mortar.Patches
 
         protected override MethodBase GetTargetMethod()
         {
-            // BaseLocalGame<TPlayerOwner>.Run(BotControllerSettings, string, InventoryController)
-            const BindingFlags flags = BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance |
-                                       BindingFlags.DeclaredOnly;
-            for (Type type = typeof(LocalGame); type != null; type = type.BaseType)
-            {
-                foreach (MethodInfo method in type.GetMethods(flags))
-                {
-                    if (method.Name == "Run" && !method.IsGenericMethodDefinition && method.GetParameters().Length == 3)
-                    {
-                        return method;
-                    }
-                }
-            }
-
-            return null;
+            return AccessTools.Method(typeof(BaseLocalGame<EftGamePlayerOwner>), "Run");
         }
 
         [PatchPrefix]
-        private static void Prefix(object __instance)
+        private static void Prefix(BaseLocalGame<EftGamePlayerOwner> __instance)
         {
             Prepare(ResolveLocationIds(__instance));
         }
@@ -59,7 +45,7 @@ namespace Mortar.Patches
                     return;
                 }
 
-                GlobalConfiguration.ArtilleryShellingGlobalSettings settings =
+                ArtilleryShellingGlobalSettings settings =
                     Singleton<GlobalConfiguration>.Instance?.ArtilleryShelling;
                 if (settings == null)
                 {
@@ -70,10 +56,11 @@ namespace Mortar.Patches
 
                 if (settings.ArtilleryMapsConfigs == null)
                 {
-                    settings.ArtilleryMapsConfigs = new Dictionary<string, ArtilleryShellingMapConfiguration>();
+                    settings.ArtilleryMapsConfigs =
+                        new Il2CppSystem.Collections.Generic.Dictionary<string, ArtilleryShellingMapConfiguration>();
                 }
 
-                if (!ReferenceEquals(_settingsOwner, settings))
+                if (_settingsOwner == null || _settingsOwner.Pointer != settings.Pointer)
                 {
                     _settingsOwner = settings;
                     _originalExplosion = settings.ProjectileExplosionParams;
@@ -87,7 +74,7 @@ namespace Mortar.Patches
                 EnsureGlobalSettings(settings);
 
                 StrikeService.ResetRaidState();
-                Plugin.Instance?.PrepareRaid();
+                Plugin.Runner?.PrepareRaid();
                 foreach (string locationId in locationIds)
                 {
                     if (!string.IsNullOrEmpty(locationId) && Array.IndexOf(SkippedLocations, locationId) < 0)
@@ -102,12 +89,11 @@ namespace Mortar.Patches
             }
         }
 
-        private static void ProcessLocation(GlobalConfiguration.ArtilleryShellingGlobalSettings settings,
+        private static void ProcessLocation(ArtilleryShellingGlobalSettings settings,
             string locationId, bool requireClientMap)
         {
             ArtilleryShellingMapConfiguration config;
-            if (StrikeService.IsSynthesized(locationId) ||
-                !settings.ArtilleryMapsConfigs.TryGetValue(locationId, out config))
+            if (StrikeService.IsSynthesized(locationId) || !settings.ArtilleryMapsConfigs.ContainsKey(locationId))
             {
                 if (!Plugin.EnableOnUnsupportedMaps.Value && !requireClientMap)
                 {
@@ -122,22 +108,23 @@ namespace Mortar.Patches
             }
             else if (OriginalMaps.TryGetValue(locationId, out ArtilleryShellingMapConfiguration original))
             {
-                config = original;
+                config = original.Clone();
             }
             else
             {
-                OriginalMaps.Add(locationId, config);
+                config = settings.ArtilleryMapsConfigs[locationId];
+                OriginalMaps.Add(locationId, config.Clone());
             }
 
             // Scheduled flags must not mutate the next raid's original zone array.
             if (config.ShellingZones != null)
             {
-                config.ShellingZones = (ArtilleryShellingZone[])config.ShellingZones.Clone();
+                config.ShellingZones = MapConfigFactory.CopyZones(config.ShellingZones);
             }
 
             if (Plugin.EnableScheduledShelling.Value && !config.PlanedShellingOn)
             {
-                MapConfigFactory.EnableScheduledShelling(ref config);
+                MapConfigFactory.EnableScheduledShelling(config);
                 Plugin.LogSource.LogInfo(
                     $"[Mortar] planned shelling enabled for '{locationId}' (delay {config.InitShellingTimer}s).");
             }
@@ -146,11 +133,11 @@ namespace Mortar.Patches
             settings.ArtilleryMapsConfigs[locationId] = config;
         }
 
-        private static void EnsureGlobalSettings(GlobalConfiguration.ArtilleryShellingGlobalSettings settings)
+        private static void EnsureGlobalSettings(ArtilleryShellingGlobalSettings settings)
         {
             if (Plugin.UseModExplosionParams.Value || settings.ProjectileExplosionParams == null)
             {
-                settings.ProjectileExplosionParams = Plugin.BuildExplosionParams();
+                settings.ProjectileExplosionParams = Plugin.BuildExplosionParams(_originalExplosion);
                 if (!_loggedExplosionOverride)
                 {
                     _loggedExplosionOverride = true;
@@ -169,21 +156,16 @@ namespace Mortar.Patches
             }
         }
 
-        private static IEnumerable<string> ResolveLocationIds(object instance)
+        private static IEnumerable<string> ResolveLocationIds(BaseLocalGame<EftGamePlayerOwner> game)
         {
             HashSet<string> ids = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             try
             {
-                // _raidSettings.selectedLocation -> key used by Run's controller-creation check.
-                object raidSettings = AccessTools.Field(instance.GetType(), "_raidSettings")?.GetValue(instance);
-                object selected = raidSettings != null
-                    ? AccessTools.Field(raidSettings.GetType(), "selectedLocation")?.GetValue(raidSettings)
-                    : null;
-                AddId(ids, ReadLocationId(selected));
+                // Key used by Run's controller-creation check.
+                AddId(ids, game._raidSettings?.selectedLocation?.Id);
 
-                // Location -> key used by GameWorld.LocationId / controller Init().
-                object location = AccessTools.Property(instance.GetType(), "Location")?.GetValue(instance);
-                AddId(ids, ReadLocationId(location));
+                // Key used by GameWorld.LocationId / controller Init().
+                AddId(ids, game.Location?.Id);
             }
             catch (Exception ex)
             {
@@ -201,24 +183,6 @@ namespace Mortar.Patches
             }
 
             ids.Add(id);
-        }
-
-        private static string ReadLocationId(object location)
-        {
-            if (location == null)
-            {
-                return null;
-            }
-
-            PropertyInfo property = AccessTools.Property(location.GetType(), "Id");
-            if (property != null && property.GetValue(location) is string id)
-            {
-                return id;
-            }
-
-            FieldInfo field = AccessTools.Field(location.GetType(), "Id") ??
-                              AccessTools.Field(location.GetType(), "_Id");
-            return field?.GetValue(location) as string;
         }
     }
 }

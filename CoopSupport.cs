@@ -6,6 +6,8 @@ namespace Mortar
     public interface IMortarNetwork
     {
         bool IsClient { get; }
+
+        bool IsHeadless { get; }
         bool RequestStrike(Vector3 position, string reason, IPlayer source);
 
         // Host-only so we can tell every client to play the siren for this location
@@ -17,6 +19,7 @@ namespace Mortar
         public static IMortarNetwork Network { get; set; }
         public static RaidRules HostRules { get; set; }
         public static bool IsClient => Network != null && Network.IsClient;
+        public static bool IsHeadless => Network != null && Network.IsHeadless;
         public static bool Enabled => Plugin.Enable.Value && (HostRules == null || HostRules.Enabled);
         public static bool WarnEveryone => HostRules?.WarnEveryone ?? Plugin.WarnEveryone.Value;
         public static bool ForceDetector => HostRules?.ForceDetector ?? Plugin.ForceDetectorForLocalPlayer.Value;

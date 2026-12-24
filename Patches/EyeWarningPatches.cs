@@ -1,14 +1,11 @@
-using System.Reflection;
 using System;
 using System.Collections.Generic;
-using System.Linq;
-using System.Reflection.Emit;
-using System.Runtime.CompilerServices;
+using System.Reflection;
 using CommonAssets.Scripts.ArtilleryShelling.Client;
 using EFT;
 using EFT.InventoryLogic;
 using HarmonyLib;
-using SPT.Reflection.Patching;
+using SPTushonka.Reflection.Patching;
 using UnityEngine;
 
 namespace Mortar.Patches
@@ -17,16 +14,18 @@ namespace Mortar.Patches
     {
         private sealed class Grip
         {
+            internal UsableHandsPrefab Hands;
             internal Transform Original;
             internal Transform Offset;
         }
 
-        private static readonly ConditionalWeakTable<WeaponPrefab, Grip> Grips =
-            new ConditionalWeakTable<WeaponPrefab, Grip>();
+        private static readonly Dictionary<IntPtr, Grip> Grips = new Dictionary<IntPtr, Grip>();
 
+#pragma warning disable SPT0001 // The Eye is created through a delegate, which is not inlined
         protected override MethodBase GetTargetMethod() =>
             AccessTools.Method(typeof(ObjectsFactory), "CreateItemUsablePrefab",
                 new[] { typeof(Item), typeof(IPlayer) });
+#pragma warning restore SPT0001
 
         [PatchPostfix]
         private static void Postfix(Item __0, GameObject __result)
@@ -49,20 +48,18 @@ namespace Mortar.Patches
             // Match the Eye's Y-axis case and base pivot to the jammer's Z-axis case center
             offset.localRotation = Quaternion.Euler(90f, 0f, 0f);
             offset.localPosition = new Vector3(0f, 0.0002f, -0.102f);
-            Grips.Add(hands, new Grip { Original = hands.ItemSpawnTransform, Offset = offset });
+            Grips[hands.Pointer] = new Grip { Hands = hands, Original = hands.ItemSpawnTransform, Offset = offset };
             hands.ItemSpawnTransform = offset;
         }
 
         internal static void Restore(WeaponPrefab prefab)
         {
-            if (!Grips.TryGetValue(prefab, out Grip grip))
+            if (Grips.Count == 0 || !Grips.Remove(prefab.Pointer, out Grip grip))
             {
                 return;
             }
 
-            Grips.Remove(prefab);
-
-            ((UsableHandsPrefab)prefab).ItemSpawnTransform = grip.Original;
+            grip.Hands.ItemSpawnTransform = grip.Original;
 
             if (grip.Offset != null)
             {
@@ -80,63 +77,43 @@ namespace Mortar.Patches
         private static void Postfix(WeaponPrefab __instance) => EyeGripPatch.Restore(__instance);
     }
 
-    internal class EyeLeftArmBlendPatch : ModulePatch
+    // VisualPass calls this right before it applies the hand IK, so both weights can be set here.
+    // Zero hand IK and an unlocked shoulder leave the left arm on its body pose.
+    internal class EyeShoulderPatch : ModulePatch
+    {
+        protected override MethodBase GetTargetMethod() => AccessTools.Method(typeof(PlayerBones), "SetShoulders");
+
+        [PatchPrefix]
+        private static void Prefix(PlayerBones __instance, ref float str)
+        {
+            if (!EyeWarning.LeftArmActive)
+            {
+                return;
+            }
+
+            Player player = EyeWarning.LocalPlayer;
+            if (player == null || player.PlayerBones != __instance || !EyeLeftArmPosePatch.UseBodyPose(player))
+            {
+                return;
+            }
+
+            str = 0f;
+            player._firstPersonLeftHand = 0f;
+            player._smoothLW = 0f;
+        }
+    }
+
+    internal class EyeLeftArmPosePatch : ModulePatch
     {
         protected override MethodBase GetTargetMethod() => AccessTools.Method(typeof(Player), "VisualPass");
 
-        [PatchTranspiler]
-        private static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
-        {
-            var code = instructions.ToList();
-            var handWeight = AccessTools.Field(typeof(Player), "_firstPersonLeftHand");
-            var shoulderCurve = AccessTools.Field(typeof(PlayerAnimator), "LEFT_SHOULDER_WEIGHT");
-            var getCurve = AccessTools.Method(typeof(Player), "GetCurveValue");
-
-            int hand = code.FindIndex(instruction =>
-                instruction.opcode == OpCodes.Stfld && Equals(instruction.operand, handWeight));
-
-            int shoulder = code.FindIndex(instruction =>
-                instruction.opcode == OpCodes.Ldsfld && Equals(instruction.operand, shoulderCurve));
-
-            if (hand < 0 || shoulder < 0 || shoulder + 1 >= code.Count || !code[shoulder + 1].Calls(getCurve) ||
-                code.Count(instruction =>
-                    instruction.opcode == OpCodes.Stfld && Equals(instruction.operand, handWeight)) != 1 ||
-                code.Count(instruction =>
-                    instruction.opcode == OpCodes.Ldsfld && Equals(instruction.operand, shoulderCurve)) != 1)
-            {
-                throw new InvalidOperationException("Mortar: left-arm blend layout changed.");
-            }
-
-            code.InsertRange(hand, new[]
-            {
-                new CodeInstruction(OpCodes.Ldarg_0),
-                new CodeInstruction(OpCodes.Call, AccessTools.Method(typeof(EyeLeftArmBlendPatch), nameof(HandWeight)))
-            });
-
-            shoulder = code.FindIndex(instruction =>
-                instruction.opcode == OpCodes.Ldsfld && Equals(instruction.operand, shoulderCurve));
-
-            code.InsertRange(shoulder + 2, new[]
-            {
-                new CodeInstruction(OpCodes.Ldarg_0),
-                new CodeInstruction(OpCodes.Call,
-                    AccessTools.Method(typeof(EyeLeftArmBlendPatch), nameof(ShoulderCurve)))
-            });
-
-            return code;
-        }
-
-        // Zero hand IK and a full shoulder curve leave the left arm on its body pose.
-        private static bool UseBodyPose(Player player) => player.FirstPersonPointOfView &&
-                                                          EyeWarning.ControlsLeftArm(player);
-
-        private static float HandWeight(float native, Player player) => UseBodyPose(player) ? 0f : native;
-        private static float ShoulderCurve(float native, Player player) => UseBodyPose(player) ? 1f : native;
+        internal static bool UseBodyPose(Player player) => player.FirstPersonPointOfView &&
+                                                           EyeWarning.ControlsLeftArm(player);
 
         [PatchPostfix]
         private static void Postfix(Player __instance)
         {
-            if (!UseBodyPose(__instance) || !__instance.HealthController.IsAlive)
+            if (!EyeWarning.LeftArmActive || !UseBodyPose(__instance) || !__instance.HealthController.IsAlive)
             {
                 return;
             }
@@ -166,48 +143,40 @@ namespace Mortar.Patches
 
     internal class EyeSwitchSoundPatch : ModulePatch
     {
+#pragma warning disable SPT0003 // The shared body only serves the same class
         protected override MethodBase GetTargetMethod() =>
             AccessTools.Method(typeof(BaseSoundPlayer), "SoundEventHandler");
+#pragma warning restore SPT0003
 
         [PatchPrefix]
-        private static bool Prefix(BaseSoundPlayer __instance, string __0, FirearmsAnimator ____firearmsAnimator)
+        private static bool Prefix(BaseSoundPlayer __instance, string soundName)
         {
-            if (!CoopSupport.Enabled)
+            if ((soundName != "Switch" && soundName != "Place") || !CoopSupport.Enabled)
             {
                 return true;
             }
 
-            switch (__0)
+            Player player = __instance.playersBridge?.iPlayer?.TryCast<Player>();
+            if (player == null)
             {
-                case "Switch":
-                {
-                    return EyeWarning.OnSwitchSound(__instance, ____firearmsAnimator);
-                }
-                case "Place":
-                {
-                    var world = Comfort.Common.Singleton<GameWorld>.Instance;
-                    if (world != null)
-                    {
-                        foreach (Player player in world.AllAlivePlayersList)
-                            if (player.HandsController?.FirearmsAnimator == ____firearmsAnimator
-                                && EyeWarning.IsEye(((IHandsController)player.HandsController).Item))
-                            {
-                                return false;
-                            }
-                    }
-
-                    break;
-                }
+                return true;
             }
 
-            return true;
+            if (soundName == "Switch")
+            {
+                return EyeWarning.OnSwitchSound(__instance, player);
+            }
+
+            return !(player.HandsController is Player.QuickUseItemController hands) || !EyeWarning.IsEye(hands.Item);
         }
     }
 
     internal class EyeUseCompletePatch : ModulePatch
     {
+#pragma warning disable SPT0003 // The shared body only serves the same class
         protected override MethodBase GetTargetMethod() =>
             AccessTools.Method(typeof(Player.QuickUseItemController), "OnUseCompleteAction");
+#pragma warning restore SPT0003
 
         [PatchPrefix]
         private static void Prefix(Player.QuickUseItemController __instance) => EyeWarning.OnUseCompleted(__instance);
@@ -229,28 +198,34 @@ namespace Mortar.Patches
             AccessTools.Method(typeof(ArtilleryAlarmLogic), "InvokeAlarmSignal");
 
         [PatchPrefix]
-        private static bool Prefix(IPlayer player) => !CoopSupport.Enabled || !EyeWarning.IsMuted(player);
-
-        [PatchTranspiler]
-        private static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
+        private static bool Prefix(ArtilleryAlarmLogic __instance, IPlayer player)
         {
-            var code = instructions.ToList();
-            var enableStereo = AccessTools.Method(typeof(BetterSource), "EnableStereo");
-            int index = code.FindIndex(instruction => instruction.Calls(enableStereo));
-            if (index < 2 || code[index - 2].opcode != OpCodes.Ldloc_3
-                          || code.Count(instruction => instruction.Calls(enableStereo)) != 1)
+            if (!CoopSupport.Enabled)
             {
-                throw new InvalidOperationException("Mortar: artillery alarm source layout changed.");
+                return true;
             }
 
-            code.InsertRange(index + 1, new[]
+            if (CoopSupport.IsHeadless || EyeWarning.IsMuted(player))
             {
-                new CodeInstruction(OpCodes.Ldarg_1),
-                new CodeInstruction(OpCodes.Ldloc_3),
-                new CodeInstruction(OpCodes.Call, AccessTools.Method(typeof(EyeWarning), "TrackAlarmSource"))
-            });
+                return false;
+            }
 
-            return code;
+            if (!EyeWarning.TracksAlarm(player))
+            {
+                return true;
+            }
+
+            // Same sound as the game plays for your own Eye, but the game doesn't keep the handle to stop it
+            if (player.HealthController.IsAlive)
+            {
+                AudioHandle alarm = MonoBehaviourSingleton<BetterAudio>.Instance.PlayNonspatial(__instance._alarmSound)
+                    .InGroup(BetterAudio.AudioSourceGroupType.Nonspatial)
+                    .WithVolume(ArtilleryAlarmLogic.ALARM_SOUND_VOLUME)
+                    .Start();
+                EyeWarning.TrackAlarm(alarm);
+            }
+
+            return false;
         }
     }
 }
