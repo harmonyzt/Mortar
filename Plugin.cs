@@ -4,10 +4,8 @@ using System.Globalization;
 using BepInEx;
 using BepInEx.Configuration;
 using BepInEx.Logging;
-using Comfort.Common;
+using BepInEx.Unity.IL2CPP;
 using EFT;
-using EFT.GlobalEvents;
-using EFT.InventoryLogic;
 using Mortar.Patches;
 using UnityEngine;
 
@@ -26,11 +24,11 @@ namespace Mortar
     //     Crosshair
     // }
 
-    [BepInPlugin("com.harmonyzt.mortar", "Mortar Strikes", "1.1.0")]
-    public class Plugin : BaseUnityPlugin
+    [BepInPlugin("com.harmonyzt.mortar", "Mortar Strikes", "2.0.0")]
+    public class Plugin : BasePlugin
     {
         public static ManualLogSource LogSource;
-        internal static Plugin Instance;
+        internal static MortarRunner Runner;
 
         // General
         internal static ConfigEntry<bool> Enable;
@@ -98,22 +96,9 @@ namespace Mortar
         internal static ConfigEntry<float> DirectionalDamageMultiplier;
         internal static ConfigEntry<int> MaxSimultaneousStrikes;
 
-        // Other
-        private Action _unsubscribeFlare;
-        private bool _raidActive;
-        private float _nextAmbientStrikeTime;
-
-        internal void PrepareRaid()
+        public override void Load()
         {
-            _raidActive = false;
-            EyeWarning.Reset();
-            MapSiren.ResetRaidState();
-        }
-
-        private void Awake()
-        {
-            Instance = this;
-            LogSource = Logger;
+            LogSource = Log;
 
             BindConfig();
 
@@ -132,24 +117,17 @@ namespace Mortar
 
             new EyeGripPatch().Enable();
             new EyeGripResetPatch().Enable();
-            new EyeLeftArmBlendPatch().Enable();
+            new EyeShoulderPatch().Enable();
+            new EyeLeftArmPosePatch().Enable();
             new EyeSwitchSoundPatch().Enable();
             new EyeUseCompletePatch().Enable();
             new EyeAlarmPatch().Enable();
 
             //new EyeProbeSpawnPatch().Enable();
 
-            EnsureFlareSubscription();
+            Runner = AddComponent<MortarRunner>();
 
-            Logger.LogInfo("[Mortar] Loaded! Terrifying, isn't it...");
-        }
-
-        private void OnDestroy()
-        {
-            _unsubscribeFlare?.Invoke();
-            _unsubscribeFlare = null;
-            EyeWarning.Reset();
-            MapSiren.Dispose();
+            Log.LogInfo("[Mortar] Loaded! Terrifying, isn't it...");
         }
 
         private void BindConfig()
@@ -342,9 +320,9 @@ namespace Mortar
                     new AcceptableValueRange<int>(0, 20)));
         }
 
-        internal static GlobalConfiguration.ArtilleryProjectileExplosionParams BuildExplosionParams()
+        internal static ArtilleryProjectileExplosionParams BuildExplosionParams(ArtilleryProjectileExplosionParams original)
         {
-            return new GlobalConfiguration.ArtilleryProjectileExplosionParams
+            return new ArtilleryProjectileExplosionParams
             {
                 MinExplosionDistance = MinExplosionDistance.Value,
                 MaxExplosionDistance = MaxExplosionDistance.Value,
@@ -362,181 +340,13 @@ namespace Mortar
                 DirectionalDamageAngle = DirectionalDamageAngle.Value,
                 DirectionalDamageMultiplier = DirectionalDamageMultiplier.Value,
                 DeadlyDistance = 1.7f,
-                FragmentType = FragmentAmmoPatch.ResolveTemplate("66ec2aa6daf127599c0c31f1")
+                FragmentType = FragmentAmmoPatch.ResolveTemplate("66ec2aa6daf127599c0c31f1"),
+                MaxShakeEffectDistance = original?.MaxShakeEffectDistance ?? 14f,
+                ShakeEffectExponentValue = original?.ShakeEffectExponentValue ?? 1f,
+                CameraPositionShakeStrength = original?.CameraPositionShakeStrength ?? 1f,
+                CameraRotationShakeStrength = original?.CameraRotationShakeStrength ?? 1f,
+                ShakeTime = original?.ShakeTime ?? 1f
             };
-        }
-
-        // Make sure we are subscribed to the flare firing event
-        private void EnsureFlareSubscription()
-        {
-            if (_unsubscribeFlare != null)
-            {
-                return;
-            }
-
-            try
-            {
-                _unsubscribeFlare = GlobalEventsController.Instance.SubscribeOnEvent<FlareSuccessEvent>(OnFlareSuccess);
-                Logger.LogInfo("[Mortar] subscribed to FlareSuccessEvent.");
-            }
-            catch (Exception ex)
-            {
-                Logger.LogError($"[Mortar] could not subscribe to FlareSuccessEvent: {ex}");
-            }
-        }
-
-        // If flare hits the success height, this gets triggered
-        private void OnFlareSuccess(FlareSuccessEvent flare)
-        {
-            try
-            {
-                if (!CoopSupport.Enabled)
-                {
-                    return;
-                }
-
-                EFlareTriggerMode mode = CoopSupport.HostRules?.FlareMode ?? FlareTriggerModeConfig.Value;
-                if (mode == EFlareTriggerMode.Off ||
-                    (mode == EFlareTriggerMode.VanillaOnly && CoopSupport.Network == null))
-                {
-                    // VanillaOnly is handled by BSG's ArtilleryShellingControllerServer.OnFlareSuccessEvent.
-                    return;
-                }
-
-                AmmoTemplate template = flare.AmmoTemplate;
-                if (template == null)
-                {
-                    return;
-                }
-
-                bool isArtilleryFlare = template.ContainsType(FlareEventType.CallArtilleryOnMyself);
-                if (mode == EFlareTriggerMode.VanillaOnly && !isArtilleryFlare)
-                {
-                    return;
-                }
-
-                if (CoopSupport.Network != null && (flare.FiredPlayer == null || !flare.FiredPlayer.IsYourPlayer))
-                {
-                    return;
-                }
-
-                if (!isArtilleryFlare && (CoopSupport.HostRules?.ExcludeQuestFlares ?? ExcludeQuestAndExitFlares.Value))
-                {
-                    if (template.ContainsType(FlareEventType.Quest)
-                        || template.ContainsType(FlareEventType.ExitActivate)
-                        || template.ContainsType(FlareEventType.Airdrop))
-                    {
-                        return;
-                    }
-                }
-
-                if (flare.FiredPlayer == null || flare.FiredPlayer.PlayerBones == null)
-                {
-                    return;
-                }
-
-                Vector3 target = (CoopSupport.HostRules?.StrikeAtFlare ?? StrikeAtFlarePosition.Value)
-                    ? flare._flarePosition
-                    : flare.FiredPlayer.Transform.position;
-
-                StrikeService.TryCallStrike(target, "flare", flare.FiredPlayer);
-            }
-            catch (Exception ex)
-            {
-                Logger.LogError($"[Mortar] OnFlareSuccess error: {ex}");
-            }
-        }
-
-        private void Update()
-        {
-            try
-            {
-                EyeWarning.Update();
-                if (!CoopSupport.Enabled)
-                {
-                    return;
-                }
-
-                ArtilleryShellingControllerServer controller = ArtilleryShellingControllerServer.Instance;
-                GameWorld world = Singleton<GameWorld>.Instance;
-                if (world == null || world.ClientShellingController == null)
-                {
-                    _raidActive = false;
-                    return;
-                }
-
-                if (!_raidActive)
-                {
-                    _raidActive = true;
-                    float min = Mathf.Min(RandomStrikeMinSeconds.Value, RandomStrikeMaxSeconds.Value);
-                    float max = Mathf.Max(RandomStrikeMinSeconds.Value, RandomStrikeMaxSeconds.Value);
-                    _nextAmbientStrikeTime = Time.time + UnityEngine.Random.Range(min, max);
-                }
-
-                // if (EnableHotkeyStrike.Value && (CoopSupport.HostRules?.AllowHotkeys ?? true) && Hotkey.Value.IsDown())
-                // {
-                //     HandleHotkey(controller);
-                // }
-
-                // Map specific chances
-                if (!CoopSupport.IsClient && controller != null && EnableRandomAmbientStrikes.Value &&
-                    Time.time >= _nextAmbientStrikeTime)
-                {
-                    float min = Mathf.Min(RandomStrikeMinSeconds.Value, RandomStrikeMaxSeconds.Value);
-                    float max = Mathf.Max(RandomStrikeMinSeconds.Value, RandomStrikeMaxSeconds.Value);
-                    _nextAmbientStrikeTime = Time.time + UnityEngine.Random.Range(min, max);
-
-                    float chance = GetAmbientChance(world.LocationId);
-                    if (chance >= 1f || (chance > 0f && UnityEngine.Random.value <= chance))
-                    {
-                        HandleAmbient(controller);
-                    }
-                }
-            }
-            catch (Exception ex)
-            {
-                Logger.LogError($"[Mortar] Update error: {ex}");
-            }
-        }
-
-        // Custom ambient strikes (not BSG route of handling)
-        private void HandleAmbient(ArtilleryShellingControllerServer controller)
-        {
-            Player player = controller._gameWorld?.MainPlayer;
-
-            if (player == null && controller._gameWorld != null)
-            {
-                foreach (Player candidate in controller._gameWorld.AllAlivePlayersList)
-                {
-                    if (!candidate.IsAI && candidate.HealthController.IsAlive)
-                    {
-                        player = candidate;
-                        break;
-                    }
-                }
-            }
-
-            if (player == null || !player.HealthController.IsAlive)
-            {
-                return;
-            }
-
-            float radius = RandomStrikeRadius.Value;
-            Vector3 offset = new Vector3(UnityEngine.Random.Range(-radius, radius), 0f,
-                UnityEngine.Random.Range(-radius, radius));
-            Vector3 target = player.Position + offset;
-
-            if (Physics.Raycast(target + Vector3.up * 300f, Vector3.down, out RaycastHit hit, 400f,
-                    EFTHardSettings.Instance.MOVEMENT_MASK))
-            {
-                target = hit.point;
-            }
-            else
-            {
-                return;
-            }
-
-            StrikeService.TryCallStrike(target, "ambient", player);
         }
 
         private static Dictionary<string, float> _parsedMapAmbientChances;

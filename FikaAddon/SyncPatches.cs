@@ -1,15 +1,21 @@
+using System.Reflection;
 using CommonAssets.Scripts.ArtilleryShelling.Client;
+using Comfort.Common;
 using EFT;
 using Fika.Core.Main.GameMode;
 using Fika.Core.Main.Players;
 using Fika.Core.Main.Utils;
 using HarmonyLib;
+using SPTushonka.Reflection.Patching;
 
 namespace Mortar.Fika
 {
-    [HarmonyPatch(typeof(BaseGameController), "InitShellingController")]
-    internal static class MapSetupPatch
+    internal class MapSetupPatch : ModulePatch
     {
+        protected override MethodBase GetTargetMethod() =>
+            AccessTools.Method(typeof(BaseGameController), nameof(BaseGameController.InitShellingController));
+
+        [PatchPrefix]
         private static void Prefix(GameWorld gameWorld, JsonType.LocationSettings.Location location)
         {
             // Fika doesn't use LocalGame.Run, which the base mod patches for solo raids
@@ -23,38 +29,54 @@ namespace Mortar.Fika
             SyncPlugin.Instance.BeginRaid();
         }
 
+        [PatchPostfix]
         private static void Postfix() => SyncPlugin.Instance.HostReady();
     }
 
-    [HarmonyPatch(typeof(ObservedPlayer), "InitObservedPlayer")]
-    internal static class PlayerReadyPatch
+    internal class PlayerReadyPatch : ModulePatch
     {
+        protected override MethodBase GetTargetMethod() =>
+            AccessTools.Method(typeof(ObservedPlayer), nameof(ObservedPlayer.InitObservedPlayer));
+
+        [PatchPostfix]
         private static void Postfix(ObservedPlayer __instance) => SyncPlugin.Instance.ApplyPlayerState(__instance);
     }
 
-    [HarmonyPatch(typeof(ArtilleryShellingControllerClient), "Init")]
-    internal static class ClientReadyPatch
+    internal class ClientReadyPatch : ModulePatch
     {
+        protected override MethodBase GetTargetMethod() =>
+            AccessTools.Method(typeof(ArtilleryShellingControllerClient), nameof(ArtilleryShellingControllerClient.Init));
+
+        [PatchPostfix]
         private static void Postfix() => SyncPlugin.Instance.ClientReady();
     }
 
-    [HarmonyPatch(typeof(ArtilleryClientProjectilesPool), "GetProjectile")]
-    internal static class ProjectileSettingsPatch
+    internal class ProjectileSettingsPatch : ModulePatch
     {
+        // The pool's own GetProjectile is inlined into this
+        protected override MethodBase GetTargetMethod() =>
+            AccessTools.Method(typeof(ArtilleryShellingControllerClient),
+                nameof(ArtilleryShellingControllerClient.CreateActiveProjectile));
+
+        [PatchPostfix]
         private static void Postfix(ArtilleryProjectileClient __result)
         {
             // The native pool prewarms before the client's settings handshake completes
-            if (CoopSupport.Enabled)
+            if (CoopSupport.Enabled && __result != null)
             {
-                __result.SetExplosiveItemParams(Comfort.Common.Singleton<GlobalConfiguration>.Instance.ArtilleryShelling
-                    .ProjectileExplosionParams);
+                __result.SetExplosiveItemParams(
+                    Singleton<GlobalConfiguration>.Instance.ArtilleryShelling.ProjectileExplosionParams);
             }
         }
     }
 
-    [HarmonyPatch(typeof(ArtilleryShellingControllerServer), "HasDetector")]
-    internal static class HumanDetectorPatch
+    internal class HumanDetectorPatch : ModulePatch
     {
+        protected override MethodBase GetTargetMethod() =>
+            AccessTools.Method(typeof(ArtilleryShellingControllerServer),
+                nameof(ArtilleryShellingControllerServer.HasDetector));
+
+        [PatchPrefix]
         private static bool Prefix(Player player, ref bool __result)
         {
             if (CoopSupport.Enabled && CoopSupport.ForceDetector && FikaBackendUtils.IsServer

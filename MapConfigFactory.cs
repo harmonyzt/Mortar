@@ -1,6 +1,6 @@
-using System.Collections.Generic;
 using CommonAssets.Scripts.ArtilleryShelling;
 using EFT;
+using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using UnityEngine;
 
 namespace Mortar
@@ -35,7 +35,7 @@ namespace Mortar
                 Rotate = 0f,
                 GridStep = new Vector2(GridStepMeters, GridStepMeters),
                 Points = new Vector2(gridPoints, gridPoints),
-                PointsWorldPositions = new Vector3[0],
+                PointsWorldPositions = new Il2CppStructArray<Vector3>(0),
                 PointRadius = Mathf.Max(4f, size / 8f),
                 AlarmStages = new[]
                 {
@@ -48,7 +48,7 @@ namespace Mortar
                 UsedInPlanedShelling = false,
                 UseInCalledShelling = true,
                 IsActive = false,
-                ZoneBounds = new List<Vector2>()
+                ZoneBounds = new Il2CppSystem.Collections.Generic.List<Vector2>()
             };
 
             // GetNearestBrigade() reads ArtilleryGuns[1] since every brigade needs at least 2 guns.
@@ -75,7 +75,7 @@ namespace Mortar
                 ShellingZones = new[] { zone },
                 Brigades = new[] { brigade },
                 PauseBetweenShellings = new Vector2(30f, 60f),
-                ArtilleryShellingAirDropSettings = new GlobalConfiguration.ArtilleryShellingAirDropSettings
+                ArtilleryShellingAirDropSettings = new ArtilleryShellingAirDropSettings
                 {
                     UseAirDrop = false,
                     AirDropTime = 60,
@@ -86,9 +86,24 @@ namespace Mortar
         }
 
         /// <summary>
+        /// A zone array of its own, so that changes don't reach the config it came from
+        /// </summary>
+        internal static Il2CppReferenceArray<ArtilleryShellingZone> CopyZones(
+            Il2CppReferenceArray<ArtilleryShellingZone> zones)
+        {
+            var copy = new Il2CppReferenceArray<ArtilleryShellingZone>(zones.Length);
+            for (int i = 0; i < zones.Length; i++)
+            {
+                copy[i] = zones[i];
+            }
+
+            return copy;
+        }
+
+        /// <summary>
         /// Turn on BSG's planned map-wide shelling for a config
         /// </summary>
-        internal static void EnableScheduledShelling(ref ArtilleryShellingMapConfiguration config)
+        internal static void EnableScheduledShelling(ArtilleryShellingMapConfiguration config)
         {
             config.PlanedShellingOn = true;
             config.InitShellingTimer = Plugin.ScheduledShellingDelaySeconds.Value;
@@ -106,7 +121,7 @@ namespace Mortar
             // ArtilleryShellingControllerServer.Init reads AirDropTime before it checks UseAirDrop
             if (config.ArtilleryShellingAirDropSettings == null)
             {
-                config.ArtilleryShellingAirDropSettings = new GlobalConfiguration.ArtilleryShellingAirDropSettings
+                config.ArtilleryShellingAirDropSettings = new ArtilleryShellingAirDropSettings
                 {
                     UseAirDrop = false,
                     AirDropTime = 60,
@@ -115,7 +130,7 @@ namespace Mortar
                 };
             }
 
-            ArtilleryShellingZone[] zones = config.ShellingZones;
+            Il2CppReferenceArray<ArtilleryShellingZone> zones = config.ShellingZones;
             if (zones == null)
             {
                 return;
@@ -124,8 +139,11 @@ namespace Mortar
             // Planned shelling only picks zones with UsedInPlanedShelling && IsActive
             for (int i = 0; i < zones.Length; i++)
             {
-                zones[i].UsedInPlanedShelling = true;
-                zones[i].IsActive = true;
+                // Reading a zone gives a copy of it
+                ArtilleryShellingZone zone = zones[i];
+                zone.UsedInPlanedShelling = true;
+                zone.IsActive = true;
+                zones[i] = zone;
             }
         }
     }

@@ -3,11 +3,13 @@ using System.Collections;
 using System.Collections.Generic;
 using System.IO;
 using System.Reflection;
+using System.Threading.Tasks;
 using Audio.SpatialSystem;
+using BepInEx.Unity.IL2CPP.Utils;
 using Comfort.Common;
 using EFT;
+using NLayer;
 using UnityEngine;
-using UnityEngine.Networking;
 
 namespace Mortar
 {
@@ -16,13 +18,15 @@ namespace Mortar
     /// </summary>
     public static class MapSiren
     {
-        private sealed class LoadedSound
+        private sealed class Pcm
         {
-            public AudioClip Clip;
-            public UnityWebRequest Request;
+            public float[] Samples;
+            public int Channels;
+            public int SampleRate;
         }
 
-        private static readonly Dictionary<string, LoadedSound> Loaded =
+        // A null clip is still loading
+        private static readonly Dictionary<string, AudioClip> Loaded =
             new(StringComparer.OrdinalIgnoreCase);
 
         private static SirenMapDefinition _map;
@@ -37,9 +41,12 @@ namespace Mortar
 
         internal static void Dispose()
         {
-            foreach (LoadedSound loaded in Loaded.Values)
+            foreach (AudioClip clip in Loaded.Values)
             {
-                loaded.Request?.Dispose();
+                if (clip != null)
+                {
+                    UnityEngine.Object.Destroy(clip);
+                }
             }
 
             Loaded.Clear();
@@ -48,7 +55,7 @@ namespace Mortar
 
         internal static void Prepare(string locationId, bool force = false)
         {
-            if (!Plugin.Enable.Value)
+            if (!Plugin.Enable.Value || CoopSupport.IsHeadless)
             {
                 return;
             }
@@ -81,8 +88,8 @@ namespace Mortar
                 return;
             }
 
-            Loaded[sound.ResourcePath] = new LoadedSound();
-            Plugin.Instance.StartCoroutine(Load(sound.ResourcePath));
+            Loaded[sound.ResourcePath] = null;
+            Plugin.Runner.StartCoroutine(Load(sound.ResourcePath));
         }
 
         public static void Trigger(string expectedLocationId = null)
@@ -139,31 +146,15 @@ namespace Mortar
                 CoopSupport.Network.BroadcastSiren(map.LocationId);
             }
 
+            if (CoopSupport.IsHeadless)
+            {
+                return;
+            }
+
             List<(SirenSoundDefinition Definition, AudioClip Clip)> ready = new();
             foreach (SirenSoundDefinition sound in map.Sounds)
             {
-                if (!Loaded.TryGetValue(sound.ResourcePath, out LoadedSound loaded) || loaded.Clip == null)
-                {
-                    continue;
-                }
-
-                AudioClip clip = loaded.Clip;
-
-                // EFT's raid load can sweep runtime clips; recover from the kept request if so.
-                if (clip.channels == 0 && loaded.Request != null)
-                {
-                    AudioClip recovered = DownloadHandlerAudioClip.GetContent(loaded.Request);
-                    if (recovered != null && recovered.channels > 0)
-                    {
-                        recovered.name = "Mortar_" + Path.GetFileNameWithoutExtension(sound.ResourcePath);
-                        recovered.hideFlags = HideFlags.DontUnloadUnusedAsset;
-
-                        loaded.Clip = recovered;
-                        clip = recovered;
-                    }
-                }
-
-                if (clip.channels > 0)
+                if (Loaded.TryGetValue(sound.ResourcePath, out AudioClip clip) && clip != null)
                 {
                     ready.Add((sound, clip));
                 }
@@ -199,7 +190,7 @@ namespace Mortar
 
             if (delay > 0f)
             {
-                Plugin.Instance.StartCoroutine(PlayDelayed(map, definition, clip, delay, duration));
+                Plugin.Runner.StartCoroutine(PlayDelayed(map, definition, clip, delay, duration));
             }
             else
             {
@@ -216,7 +207,11 @@ namespace Mortar
             float delay,
             float duration)
         {
-            yield return new WaitForSecondsRealtime(delay);
+            float start = Time.realtimeSinceStartup;
+            while (Time.realtimeSinceStartup - start < delay)
+            {
+                yield return null;
+            }
 
             if (!Plugin.Enable.Value)
             {
@@ -252,17 +247,18 @@ namespace Mortar
 
                 Vector3 origin = definition.Origin ?? map.Origin;
 
+                PlayOptions options = PlayOptions.Default;
+                options.volume = definition.Volume;
+                options.occlusionTest = EOcclusionTest.None;
+                options.spatialize = definition.Spatial;
+                options.isLooped = definition.Loop;
+
                 BetterSource source = audio.PlayAtPoint(
                     origin,
                     clip,
                     BetterAudio.AudioSourceGroupType.Environment,
                     2000,
-                    definition.Volume,
-                    EOcclusionTest.None,
-                    null,
-                    spatialize: definition.Spatial,
-                    oneShot: false,
-                    autoReleaseSource: false);
+                    ref options);
 
                 if (source == null)
                 {
@@ -282,7 +278,7 @@ namespace Mortar
                 source.Loop = definition.Loop;
                 source.SetBaseVolume(definition.Volume);
                 source.UpdateSourceVolume(1f);
-                Plugin.Instance.StartCoroutine(DriveSource(source, definition, origin, duration));
+                Plugin.Runner.StartCoroutine(DriveSource(new AudioHandle(source), definition, origin, duration));
             }
             catch (Exception ex)
             {
@@ -295,7 +291,7 @@ namespace Mortar
         /// Releases the source when the (possibly looped) sound is done
         /// </summary>
         private static IEnumerator DriveSource(
-            BetterSource source,
+            AudioHandle handle,
             SirenSoundDefinition definition,
             Vector3 origin,
             float duration)
@@ -304,8 +300,10 @@ namespace Mortar
             float volumeFactor = 1f;
             float elapsed = 0f;
 
-            while (elapsed < duration && source != null)
+            // The game takes a finished source back by itself and hands it to the next sound
+            while (elapsed < duration && handle.IsValid)
             {
+                BetterSource source = handle.Source;
                 float targetCutoff = 22000f;
                 float targetVolume = 1f;
 
@@ -342,150 +340,97 @@ namespace Mortar
                 yield return null;
             }
 
-            if (source != null)
+            if (handle.IsValid)
             {
+                BetterSource source = handle.Source;
                 source.SetLowPassFilterParameters(22000f, 1f);
                 source.SetOcclusionVolumeFactor(1f);
                 source.UpdateSourceVolume(1f);
-                source.Release();
+                handle.Release();
             }
         }
 
+        // The game ships without Unity's audio downloader, so the MP3 is decoded here
         private static IEnumerator Load(string resourcePath)
         {
-            string filePath = ResolveAudioFile(resourcePath);
-            if (filePath == null)
+            Task<Pcm> decoding = Task.Run(() => Decode(resourcePath));
+            while (!decoding.IsCompleted)
             {
-                Loaded.Remove(resourcePath);
+                yield return null;
+            }
+
+            if (!Loaded.TryGetValue(resourcePath, out AudioClip existing) || existing != null)
+            {
                 yield break;
             }
 
-            UnityWebRequest request = UnityWebRequestMultimedia.GetAudioClip(
-                new Uri(filePath).AbsoluteUri, GetAudioType(filePath));
-            bool keepRequest = false;
-
-            try
+            if (decoding.IsFaulted)
             {
-                if (request.downloadHandler is DownloadHandlerAudioClip handler)
-                {
-                    handler.streamAudio = false;
-                }
-
-                yield return request.SendWebRequest();
-
-                if (request.result != UnityWebRequest.Result.Success)
-                {
-                    Plugin.LogSource.LogWarning(
-                        $"[Mortar] Siren '{resourcePath}' failed to load: {request.error}");
-                }
-                else
-                {
-                    AudioClip clip = DownloadHandlerAudioClip.GetContent(request);
-                    if (clip == null)
-                    {
-                        Plugin.LogSource.LogWarning($"[Mortar] Siren '{resourcePath}' is empty.");
-                    }
-                    else
-                    {
-                        clip.name = "Mortar_" + Path.GetFileNameWithoutExtension(resourcePath);
-                        clip.hideFlags = HideFlags.DontUnloadUnusedAsset;
-
-                        if (Loaded.TryGetValue(resourcePath, out LoadedSound loaded))
-                        {
-                            loaded.Clip = clip;
-                            loaded.Request = request;
-                            keepRequest = true;
-                        }
-
-                        Plugin.LogSource.LogInfo(
-                            $"[Mortar] Siren prewarmed: '{resourcePath}' " +
-                            $"({clip.length:0.0}s, channels={clip.channels}, freq={clip.frequency}).");
-                    }
-                }
+                Loaded.Remove(resourcePath);
+                Plugin.LogSource.LogWarning(
+                    $"[Mortar] Siren '{resourcePath}' failed to load: {decoding.Exception.InnerException?.Message}");
+                yield break;
             }
-            finally
+
+            Pcm pcm = decoding.Result;
+            AudioClip clip = AudioClip.Create("Mortar_" + Path.GetFileNameWithoutExtension(resourcePath),
+                pcm.Samples.Length / pcm.Channels, pcm.Channels, pcm.SampleRate, false);
+            clip.SetData(pcm.Samples, 0);
+            clip.hideFlags = HideFlags.DontUnloadUnusedAsset;
+            Loaded[resourcePath] = clip;
+
+            Plugin.LogSource.LogInfo($"[Mortar] Siren prewarmed: '{resourcePath}' " +
+                                     $"({clip.length:0.0}s, channels={clip.channels}, freq={clip.frequency}).");
+        }
+
+        private static Pcm Decode(string resourcePath)
+        {
+            using Stream stream = OpenAudio(resourcePath);
+            using MpegFile mp3 = new MpegFile(stream);
+
+            List<float> samples = new List<float>();
+            float[] buffer = new float[1 << 16];
+            int read;
+            while ((read = mp3.ReadSamples(buffer, 0, buffer.Length)) > 0)
             {
-                if (!keepRequest)
-                {
-                    request.Dispose();
-                    Loaded.Remove(resourcePath);
-                }
+                samples.AddRange(new ArraySegment<float>(buffer, 0, read));
             }
+
+            if (samples.Count == 0)
+            {
+                throw new InvalidDataException("no audio in the file");
+            }
+
+            return new Pcm { Samples = samples.ToArray(), Channels = mp3.Channels, SampleRate = mp3.SampleRate };
         }
 
         /// <summary>
         /// Prefer an external Resources/ next to the DLL
         /// </summary>
-        private static string ResolveAudioFile(string resourcePath)
+        private static Stream OpenAudio(string resourcePath)
         {
-            string relative = resourcePath.Replace('\\', '/');
             Assembly assembly = typeof(MapSiren).Assembly;
 
             string assemblyDir = Path.GetDirectoryName(assembly.Location);
             if (!string.IsNullOrEmpty(assemblyDir))
             {
-                string external = Path.Combine(
-                    assemblyDir, "Resources", relative.Replace('/', Path.DirectorySeparatorChar));
+                string external = Path.Combine(assemblyDir, "Resources", resourcePath);
                 if (File.Exists(external))
                 {
-                    return external;
+                    return File.OpenRead(external);
                 }
             }
 
-            string suffix = relative.Replace('/', '.');
-            string resourceName = null;
+            string suffix = resourcePath.Replace('/', '.');
             foreach (string name in assembly.GetManifestResourceNames())
             {
                 if (name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
                 {
-                    resourceName = name;
-                    break;
+                    return assembly.GetManifestResourceStream(name);
                 }
             }
 
-            if (resourceName == null)
-            {
-                Plugin.LogSource.LogWarning(
-                    $"[Mortar] Siren '{resourcePath}' is missing from Resources and the assembly.");
-                return null;
-            }
-
-            using Stream stream = assembly.GetManifestResourceStream(resourceName);
-            if (stream == null)
-            {
-                return null;
-            }
-
-            string cacheDir = Path.Combine(Path.GetTempPath(), "Mortar.Sirens");
-            string file = Path.Combine(cacheDir, relative.Replace('/', Path.DirectorySeparatorChar));
-            string directory = Path.GetDirectoryName(file);
-
-            if (!string.IsNullOrEmpty(directory))
-            {
-                Directory.CreateDirectory(directory);
-            }
-
-            if (!File.Exists(file) || new FileInfo(file).Length != stream.Length)
-            {
-                using FileStream output = File.Create(file);
-
-                stream.CopyTo(output);
-            }
-
-            return file;
-        }
-
-        private static AudioType GetAudioType(string path)
-        {
-            switch (Path.GetExtension(path).ToLowerInvariant())
-            {
-                case ".mp3":
-                    return AudioType.MPEG;
-                case ".wav":
-                    return AudioType.WAV;
-                default:
-                    return AudioType.OGGVORBIS;
-            }
+            throw new FileNotFoundException("missing from Resources and the assembly");
         }
     }
 }

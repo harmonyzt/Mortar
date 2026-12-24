@@ -20,7 +20,7 @@ namespace Mortar
             new Dictionary<string, Player.QuickUseItemController>();
 
         private static readonly HashSet<string> MutedPlayers = new HashSet<string>();
-        private static readonly HashSet<BetterSource> AlarmSources = new HashSet<BetterSource>();
+        private static readonly List<AudioHandle> Alarms = new List<AudioHandle>();
 
         private static readonly Dictionary<string, BaseSoundPlayer> RemoteSwitchSounds =
             new Dictionary<string, BaseSoundPlayer>();
@@ -36,8 +36,13 @@ namespace Mortar
         private static float _speed;
         private static BaseSoundPlayer _switchSound;
 
-        internal static bool IsEye(Item item) => item != null && (string)item.TemplateId == TemplateId;
+        internal static bool IsEye(Item item) => item != null && item.StringTemplateId == TemplateId;
         public static bool IsMuted(IPlayer player) => player != null && MutedPlayers.Contains(player.ProfileId);
+
+        // Cheap check for patches that run for every player each frame
+        internal static bool LeftArmActive => _drawing || _controller != null || StowingControllers.Count > 0;
+
+        internal static Player LocalPlayer => _player;
 
         internal static bool ControlsLeftArm(Player player)
         {
@@ -51,18 +56,13 @@ namespace Mortar
                    && (_drawing || hands == _controller || StowingControllers.Contains(hands));
         }
 
-        internal static void TrackAlarmSource(IPlayer player, BetterSource source)
-        {
-            if (!CoopSupport.Enabled || !Plugin.EnableEyeInteraction.Value || player == null
-                || !player.IsYourPlayer || source == null)
-            {
-                return;
-            }
+        internal static bool TracksAlarm(IPlayer player) =>
+            CoopSupport.Enabled && Plugin.EnableEyeInteraction.Value && player != null && player.IsYourPlayer;
 
-            if (AlarmSources.Add(source))
-            {
-                source.OnReleased += AlarmReleased;
-            }
+        internal static void TrackAlarm(AudioHandle alarm)
+        {
+            Alarms.RemoveAll(handle => !handle.IsValid);
+            Alarms.Add(alarm);
 
             if (!_drawing && _controller == null && (!_pending || float.IsPositiveInfinity(_drawAt)))
             {
@@ -71,28 +71,22 @@ namespace Mortar
             }
         }
 
-        private static void AlarmReleased(BetterSource source)
-        {
-            source.OnReleased -= AlarmReleased;
-
-            AlarmSources.Remove(source);
-        }
-
         private static void StopAlarm()
         {
-            foreach (BetterSource source in AlarmSources.ToArray())
+            foreach (AudioHandle alarm in Alarms)
             {
-                AlarmReleased(source);
-                if (source != null)
+                if (alarm.IsValid)
                 {
-                    source.Stop(0f);
+                    alarm.Stop(0f);
                 }
             }
+
+            Alarms.Clear();
         }
 
         internal static void Queue()
         {
-            if (!CoopSupport.Enabled || !Plugin.EnableEyeInteraction.Value)
+            if (!CoopSupport.Enabled || CoopSupport.IsHeadless || !Plugin.EnableEyeInteraction.Value)
             {
                 return;
             }
@@ -146,12 +140,9 @@ namespace Mortar
             }
         }
 
-        internal static bool OnSwitchSound(BaseSoundPlayer sound, FirearmsAnimator animator)
+        internal static bool OnSwitchSound(BaseSoundPlayer sound, Player player)
         {
-            GameWorld world = Singleton<GameWorld>.Instance;
-            Player player =
-                world?.AllAlivePlayersList.FirstOrDefault(p => p.HandsController?.FirearmsAnimator == animator);
-            if (!(player?.HandsController is Player.QuickUseItemController controller))
+            if (!(player.HandsController is Player.QuickUseItemController controller))
             {
                 return true;
             }
@@ -199,7 +190,8 @@ namespace Mortar
         internal static void Update()
         {
             GameWorld world = Singleton<GameWorld>.Instance;
-            if (world == null || world.ClientShellingController == null || !CoopSupport.Enabled)
+            if (world == null || world.ClientShellingController == null || !CoopSupport.Enabled ||
+                CoopSupport.IsHeadless)
             {
                 Reset();
 
@@ -246,14 +238,14 @@ namespace Mortar
                 return;
             }
 
-            IHandsController hands = player.HandsController;
+            Player.AbstractHandsController hands = player.HandsController;
             if (!hands.CanRemove() || hands.IsHandsProcessing() || hands.IsInInteractionStrictCheck()
                 || hands.InCanNotBeInterruptedOperation())
             {
                 return;
             }
 
-            Item eye = player.Inventory.GetPlayerItems(EPlayerItems.NonQuestItems).FirstOrDefault(IsEye);
+            Item eye = FindEye(player);
             if (eye == null)
             {
                 _pending = false;
@@ -267,15 +259,7 @@ namespace Mortar
             {
                 HoldChanged?.Invoke(true);
                 // Proceed owns the hands transition and Fika's normal inventory/hands replication.
-                player.Proceed(eye, (Result<IQuickUseItem> result) =>
-                {
-                    if (result.Failed)
-                    {
-                        _drawing = false;
-                        HoldChanged?.Invoke(false);
-                        Plugin.LogSource.LogWarning($"[Mortair] Eye hands transition failed: {result.Error}");
-                    }
-                }, false);
+                player.Proceed(eye, new Action<Result<IQuickUseItem>>(OnProceeded), false);
             }
             catch (Exception ex)
             {
@@ -283,6 +267,33 @@ namespace Mortar
                 HoldChanged?.Invoke(false);
                 Plugin.LogSource.LogError($"[Mortair] Eye hands transition failed: {ex}");
             }
+        }
+
+        private static void OnProceeded(Result<IQuickUseItem> result)
+        {
+            if (!result.Failed)
+            {
+                return;
+            }
+
+            _drawing = false;
+            HoldChanged?.Invoke(false);
+            Plugin.LogSource.LogWarning($"[Mortair] Eye hands transition failed: {result.Error}");
+        }
+
+        private static Item FindEye(Player player)
+        {
+            var items = new Il2CppSystem.Collections.Generic.List<Item>();
+            player.Inventory.GetPlayerItemsNonAlloc(items, EPlayerItems.NonQuestItems);
+            for (int i = 0; i < items.Count; i++)
+            {
+                if (IsEye(items[i]))
+                {
+                    return items[i];
+                }
+            }
+
+            return null;
         }
 
         internal static void OnUseCompleted(Player.QuickUseItemController controller)
@@ -302,7 +313,8 @@ namespace Mortar
 
         private static void Release(bool switchOff = false)
         {
-            if (_controller != null && !_controller.Destroyed)
+            // The animator is already gone when the raid ends while the Eye is held
+            if (_controller != null && !_controller.Destroyed && _controller.FirearmsAnimator != null)
             {
                 _controller.FirearmsAnimator.SetAnimationSpeed(_speed);
                 if (switchOff)
@@ -328,9 +340,15 @@ namespace Mortar
 
         private static void UpdateStowing()
         {
+            if (StowingControllers.Count == 0)
+            {
+                return;
+            }
+
             foreach (Player.QuickUseItemController controller in StowingControllers.ToArray())
             {
-                if (controller == null || controller.Destroyed || controller._player.HandsController != controller)
+                if (controller == null || controller.Destroyed || controller.FirearmsAnimator == null ||
+                    controller._player.HandsController != controller)
                 {
                     StowingControllers.Remove(controller);
                     continue;

@@ -1,11 +1,12 @@
 using System;
 using System.Collections.Generic;
-using System.Threading.Tasks;
 using CommonAssets.Scripts.ArtilleryShelling;
 using EFT;
 using EFT.Communications;
 using EFT.GlobalEvents;
+using Il2CppInterop.Runtime.InteropTypes.Arrays;
 using UnityEngine;
+using Task = Il2CppSystem.Threading.Tasks.Task;
 
 namespace Mortar
 {
@@ -16,7 +17,7 @@ namespace Mortar
     {
         private static readonly HashSet<string> SynthesizedMaps = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         private static float _lastStrikeTime = float.NegativeInfinity;
-        private static readonly HashSet<Task> PendingStrikes = new HashSet<Task>();
+        private static readonly List<Task> PendingStrikes = new List<Task>();
 
         internal static void TrackPending(Task task)
         {
@@ -60,8 +61,8 @@ namespace Mortar
                 max = 1;
             }
 
-            PendingStrikes.RemoveWhere(task => task.IsCompleted);
-            return controller.dictionary_0.Count + controller._zonesInEventShelling.Count + PendingStrikes.Count >= max;
+            PendingStrikes.RemoveAll(task => task.IsCompleted);
+            return controller._zonesInCurrentShelling.Count + controller._zonesInEventShelling.Count + PendingStrikes.Count >= max;
         }
 
         public static bool CanStrikeNow(ArtilleryShellingControllerServer controller)
@@ -141,7 +142,7 @@ namespace Mortar
         {
             problem = null;
 
-            ArtilleryShellingZone[] zones = controller._currentMapConfiguration.ShellingZones;
+            Il2CppReferenceArray<ArtilleryShellingZone> zones = controller._currentMapConfiguration.ShellingZones;
             if (zones == null || zones.Length == 0)
             {
                 problem = "map config has no shelling zones.";
@@ -166,7 +167,7 @@ namespace Mortar
                 return false;
             }
 
-            ArtilleryBrigade[] brigades = controller._currentMapConfiguration.Brigades;
+            Il2CppReferenceArray<ArtilleryBrigade> brigades = controller._currentMapConfiguration.Brigades;
             if (brigades == null || brigades.Length == 0)
             {
                 problem = "map config has no brigades.";
@@ -176,7 +177,7 @@ namespace Mortar
 
             for (int i = 0; i < brigades.Length; i++)
             {
-                ArtilleryGun[] guns = brigades[i].ArtilleryGuns;
+                Il2CppReferenceArray<ArtilleryGun> guns = brigades[i].ArtilleryGuns;
                 if (guns == null || guns.Length < 2)
                 {
                     problem = $"brigade {brigades[i].ID} has fewer than 2 guns.";
@@ -190,14 +191,14 @@ namespace Mortar
 
         private static void RepositionGuns(ArtilleryShellingControllerServer controller, Vector3 target)
         {
-            ArtilleryBrigade[] brigades = controller._currentMapConfiguration.Brigades;
+            Il2CppReferenceArray<ArtilleryBrigade> brigades = controller._currentMapConfiguration.Brigades;
             if (brigades == null)
             {
                 return;
             }
 
-            // _currentMapConfiguration is a struct copy, but Brigades is a reference to the same array
-            // and ArtilleryGun is a class, so these mutations are visible to Shot().
+            // _currentMapConfiguration and its brigades are struct copies, but they share the ArtilleryGun
+            // objects, so these mutations are visible to Shot().
             float distance = Plugin.SynthGunDistance.Value;
             float angle = UnityEngine.Random.Range(0f, 360f) * Mathf.Deg2Rad;
             Vector3 battery = target + new Vector3(Mathf.Cos(angle) * distance, 0f, Mathf.Sin(angle) * distance);
@@ -213,7 +214,7 @@ namespace Mortar
 
             for (int i = 0; i < brigades.Length; i++)
             {
-                ArtilleryGun[] guns = brigades[i].ArtilleryGuns;
+                Il2CppReferenceArray<ArtilleryGun> guns = brigades[i].ArtilleryGuns;
                 if (guns == null)
                 {
                     continue;
@@ -237,7 +238,7 @@ namespace Mortar
                 {
                     NotifyEvent notifyEvent = GlobalEventsController.CreateEvent<NotifyEvent>();
                     notifyEvent.MessageType = NotifyEvent.EMessageType.ArtilleryBusy;
-                    notifyEvent.ReceiverId = source.Id;
+                    notifyEvent.ReceiverId = source.RaidId;
                     notifyEvent.Invoke();
                     
                     return;

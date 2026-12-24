@@ -6,3 +6,6 @@ bin/
 Folder.DotSettings.user
 Mortar.sln.DotSettings.user
 
+
+# Zip packed by the build
+/Mortar.zip

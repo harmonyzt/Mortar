@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using BepInEx;
+using BepInEx.Unity.IL2CPP;
 using Comfort.Common;
 using CommonAssets.Scripts.ArtilleryShelling;
 using EFT;
@@ -14,30 +15,29 @@ using Fika.Core.Modding;
 using Fika.Core.Modding.Events;
 using Fika.Core.Networking;
 using Fika.Core.Networking.LiteNetLib;
-using HarmonyLib;
 using UnityEngine;
 
 namespace Mortar.Fika
 {
-    [BepInPlugin("com.harmonyzt.Mortar.Fika", "Mortar Fika Sync", "1.1.0")]
-    [BepInDependency("com.harmonyzt.mortar", "1.1.0")]
-    [BepInDependency("com.fika.core", "2.4.6")]
-    public sealed class SyncPlugin : BaseUnityPlugin, IMortarNetwork
+    [BepInPlugin("com.harmonyzt.Mortar.Fika", "Mortar Fika Sync", "2.0.0")]
+    [BepInDependency("com.harmonyzt.mortar", ">=2.0.0")]
+    [BepInDependency("com.fika.core", ">=3.0.0")]
+    public sealed class SyncPlugin : BasePlugin, IMortarNetwork
     {
         internal static SyncPlugin Instance;
-        private const string ProtocolVersion = "2";
+        private const string ProtocolVersion = "3";
         private IFikaNetworkManager _manager;
-        private Harmony _harmony;
-        private Action _unsubscribe;
         private bool _ready;
         private bool _hostReady;
+        private bool _subscribed;
         private readonly Dictionary<string, int[]> _warnings = new Dictionary<string, int[]>();
         private readonly Dictionary<int, MortairPacket> _eyeStates = new Dictionary<int, MortairPacket>();
         private readonly Dictionary<int, AlertState> _alerts = new Dictionary<int, AlertState>();
         private readonly Dictionary<NetPeer, int> _waitingPeers = new Dictionary<NetPeer, int>();
         public bool IsClient => FikaBackendUtils.IsClient;
+        public bool IsHeadless => FikaBackendUtils.IsHeadless;
 
-        private void Awake()
+        public override void Load()
         {
             Instance = this;
             CoopSupport.Network = this;
@@ -46,41 +46,37 @@ namespace Mortar.Fika
             FikaEventDispatcher.SubscribeEvent<FikaGameEndedEvent>(OnGameEnded);
 
             EyeWarning.HoldChanged += OnEyeChanged;
-            _unsubscribe = GlobalEventsController.Instance.SubscribeOnEvent<ShellingNotifyEvent>(OnWarning);
-            _unsubscribe +=
-                GlobalEventsController.Instance.SubscribeOnEvent<ChangePlayerShellingAlertStateEvent>(OnAlert);
-            _unsubscribe += GlobalEventsController.Instance.SubscribeOnEvent<NotifyEvent>(OnNotify);
-            _unsubscribe +=
-                GlobalEventsController.Instance.SubscribeOnEvent<LastShellingExplosionZoneEvent>(OnZoneEnded);
 
-            _harmony = new Harmony("com.harmonyzt.Mortar.Fika");
-            _harmony.PatchAll(typeof(SyncPlugin).Assembly);
+            new MapSetupPatch().Enable();
+            new PlayerReadyPatch().Enable();
+            new ClientReadyPatch().Enable();
+            new ProjectileSettingsPatch().Enable();
+            new HumanDetectorPatch().Enable();
 
-            Logger.LogInfo("[Mortair] Fika sync loaded.");
+            Log.LogInfo("[Mortair] Fika sync loaded.");
         }
 
-        private void OnDestroy()
+        private void SubscribeGameEvents()
         {
-            FikaEventDispatcher.UnsubscribeEvent<FikaNetworkManagerCreatedEvent>(OnManagerCreated);
-            FikaEventDispatcher.UnsubscribeEvent<FikaGameEndedEvent>(OnGameEnded);
-
-            EyeWarning.HoldChanged -= OnEyeChanged;
-
-            _unsubscribe?.Invoke();
-            _harmony?.UnpatchSelf();
-
-            if (CoopSupport.Network == this)
+            if (_subscribed)
             {
-                CoopSupport.Network = null;
-                CoopSupport.HostRules = null;
+                return;
             }
 
-            Instance = null;
+            _subscribed = true;
+            GlobalEventsController events = GlobalEventsController.Instance;
+            events.SubscribeOnEvent<ShellingNotifyEvent>(new Action<ShellingNotifyEvent>(OnWarning));
+            events.SubscribeOnEvent<ChangePlayerShellingAlertStateEvent>(
+                new Action<ChangePlayerShellingAlertStateEvent>(OnAlert));
+            events.SubscribeOnEvent<NotifyEvent>(new Action<NotifyEvent>(OnNotify));
+            events.SubscribeOnEvent<LastShellingExplosionZoneEvent>(
+                new Action<LastShellingExplosionZoneEvent>(OnZoneEnded));
         }
 
         private void OnManagerCreated(FikaNetworkManagerCreatedEvent ev)
         {
             _manager = ev.Manager;
+            SubscribeGameEvents();
             _waitingPeers.Clear();
             BeginRaid();
             _manager.RegisterPacket<MortairPacket, NetPeer>(Receive);
@@ -149,7 +145,7 @@ namespace Mortar.Fika
                 return;
             }
 
-            // Logger.LogDebug($"[Mortar] Broadcasting siren for '{locationId}'.");
+            // Log.LogDebug($"[Mortar] Broadcasting siren for '{locationId}'.");
             
             Send(new MortairPacket { Kind = PacketKind.Siren, Text = locationId });
         }
@@ -162,10 +158,10 @@ namespace Mortar.Fika
                 : null;
         }
 
-        private static FikaPlayer FindPlayerId(int playerId)
+        private static FikaPlayer FindRaidId(int raidId)
         {
             return CoopHandler.TryGetCoopHandler(out CoopHandler handler)
-                ? handler.HumanPlayers.FirstOrDefault(player => player.PlayerId == playerId)
+                ? handler.HumanPlayers.FirstOrDefault(player => player.RaidId == raidId)
                 : null;
         }
 
@@ -234,7 +230,7 @@ namespace Mortar.Fika
                         if (packet.Flag || target == local)
                         {
                             GlobalEventsController.CreateEvent<ShellingNotifyEvent>()
-                                .Invoke(new[] { local.PlayerId }, packet.Text);
+                                .Invoke(new[] { local.RaidId }, packet.Text);
                         }
 
                         break;
@@ -243,7 +239,7 @@ namespace Mortar.Fika
                         if (target != null)
                         {
                             GlobalEventsController.CreateEvent<ChangePlayerShellingAlertStateEvent>()
-                                .Invoke(target.PlayerId, packet.Text, packet.Position);
+                                .Invoke(target.RaidId, packet.Text, packet.Position);
                         }
 
                         break;
@@ -252,7 +248,7 @@ namespace Mortar.Fika
                         {
                             NotifyEvent ev = GlobalEventsController.CreateEvent<NotifyEvent>();
                             ev.MessageType = NotifyEvent.EMessageType.ArtilleryBusy;
-                            ev.ReceiverId = local.PlayerId;
+                            ev.ReceiverId = local.RaidId;
                             ev.Invoke();
                         }
 
@@ -267,7 +263,7 @@ namespace Mortar.Fika
             }
             catch (Exception ex)
             {
-                Logger.LogError($"[Mortair] sync packet {packet.Kind} failed: {ex}");
+                Log.LogError($"[Mortair] sync packet {packet.Kind} failed: {ex}");
             }
         }
 
@@ -293,27 +289,22 @@ namespace Mortar.Fika
             GameWorld world = Singleton<GameWorld>.Instance;
             var globals = Singleton<GlobalConfiguration>.Instance?.ArtilleryShelling;
             if (!_hostReady || world == null || globals?.ArtilleryMapsConfigs == null ||
-                !globals.ArtilleryMapsConfigs.TryGetValue(world.LocationId, out ArtilleryShellingMapConfiguration map))
+                !globals.ArtilleryMapsConfigs.ContainsKey(world.LocationId))
             {
                 _waitingPeers[peer] = recipientId;
                 return;
             }
 
+            ArtilleryShellingMapConfiguration map = globals.ArtilleryMapsConfigs[world.LocationId];
             if (world.ServerShellingController?._currentMapConfiguration.ShellingZones != null)
             {
                 map = world.ServerShellingController._currentMapConfiguration;
             }
 
-            // Clients need zone definitions for alarms, not the host's impact grid
-            map.ShellingZones = (ArtilleryShellingZone[])map.ShellingZones.Clone();
-            for (int i = 0; i < map.ShellingZones.Length; i++)
-            {
-                map.ShellingZones[i].PointsWorldPositions = Array.Empty<Vector3>();
-            }
-
             var snapshot = new RaidSnapshot
             {
-                Location = world.LocationId, Map = map, Explosion = globals.ProjectileExplosionParams,
+                Location = world.LocationId, Map = WireMap.From(map),
+                Explosion = WireExplosion.From(globals.ProjectileExplosionParams),
                 Rules = CoopSupport.GetLocalRules(), Warnings = _warnings
                     .Where(entry => CoopSupport.WarnEveryone || entry.Value.Contains(recipientId))
                     .Select(entry => entry.Key).ToArray()
@@ -342,30 +333,31 @@ namespace Mortar.Fika
             RaidSnapshot snapshot = WireJson.Deserialize<RaidSnapshot>(json);
             GameWorld world = Singleton<GameWorld>.Instance;
             if (snapshot == null || world == null || snapshot.Location != world.LocationId
-                || snapshot.Map.ShellingZones == null || snapshot.Explosion == null || snapshot.Rules == null)
+                || snapshot.Map?.ShellingZones == null || snapshot.Explosion == null || snapshot.Rules == null)
             {
                 throw new InvalidOperationException("Invalid Mortair raid settings.");
             }
 
             var globals = Singleton<GlobalConfiguration>.Instance.ArtilleryShelling;
-            globals.ProjectileExplosionParams = snapshot.Explosion;
-            globals.ArtilleryMapsConfigs[world.LocationId] = snapshot.Map;
-            world.ClientShellingController._currentMapConfiguration = snapshot.Map;
+            ArtilleryShellingMapConfiguration map = snapshot.Map.ToGame();
+            globals.ProjectileExplosionParams = snapshot.Explosion.ToGame();
+            globals.ArtilleryMapsConfigs[world.LocationId] = map;
+            world.ClientShellingController._currentMapConfiguration = map;
 
             CoopSupport.HostRules = snapshot.Rules;
             bool first = !_ready;
             _ready = true;
 
-            if (first && snapshot.Warnings != null)
+            if (first && snapshot.Warnings != null && world.MainPlayer != null)
             {
                 foreach (string zone in snapshot.Warnings)
                 {
                     GlobalEventsController.CreateEvent<ShellingNotifyEvent>()
-                        .Invoke(new[] { world.MainPlayer.PlayerId }, zone);
+                        .Invoke(new[] { world.MainPlayer.RaidId }, zone);
                 }
             }
 
-            Logger.LogDebug("[Mortair] host raid settings applied.");
+            Log.LogDebug("[Mortair] host raid settings applied.");
         }
 
         private void OnWarning(ShellingNotifyEvent ev)
@@ -375,7 +367,7 @@ namespace Mortar.Fika
                 return;
             }
 
-            _warnings[ev.ZoneId] = (ev.PlayersIDs ?? Array.Empty<int>()).Select(FindPlayerId)
+            _warnings[ev.ZoneId] = (ev.PlayersIDs ?? Array.Empty<int>()).Select(FindRaidId)
                 .Where(player => player != null).Select(player => player.NetId).ToArray();
             if (CoopSupport.WarnEveryone)
             {
@@ -385,7 +377,7 @@ namespace Mortar.Fika
             {
                 foreach (int id in ev.PlayersIDs)
                 {
-                    FikaPlayer player = FindPlayerId(id);
+                    FikaPlayer player = FindRaidId(id);
                     if (player != null)
                     {
                         Send(new MortairPacket { Kind = PacketKind.Warning, NetId = player.NetId, Text = ev.ZoneId });
@@ -409,7 +401,7 @@ namespace Mortar.Fika
                 return;
             }
 
-            FikaPlayer player = FindPlayerId(ev.PlayerId);
+            FikaPlayer player = FindRaidId(ev.PlayerRaidId);
             if (player == null)
             {
                 return;
@@ -436,7 +428,7 @@ namespace Mortar.Fika
                 return;
             }
 
-            FikaPlayer player = FindPlayerId(ev.ReceiverId);
+            FikaPlayer player = FindRaidId(ev.ReceiverId);
             if (player != null)
             {
                 Send(new MortairPacket { Kind = PacketKind.Busy, NetId = player.NetId });
@@ -486,7 +478,7 @@ namespace Mortar.Fika
             if (_alerts.TryGetValue(player.NetId, out AlertState alert))
             {
                 GlobalEventsController.CreateEvent<ChangePlayerShellingAlertStateEvent>()
-                    .Invoke(player.PlayerId, alert.Zone, alert.Point);
+                    .Invoke(player.RaidId, alert.Zone, alert.Point);
             }
         }
 
@@ -496,14 +488,5 @@ namespace Mortar.Fika
             internal Vector3 Point;
             internal float Time;
         }
-    }
-
-    internal sealed class RaidSnapshot
-    {
-        public string Location;
-        public ArtilleryShellingMapConfiguration Map;
-        public GlobalConfiguration.ArtilleryProjectileExplosionParams Explosion;
-        public RaidRules Rules;
-        public string[] Warnings;
     }
 }

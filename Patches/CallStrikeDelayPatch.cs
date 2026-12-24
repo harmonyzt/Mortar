@@ -1,8 +1,8 @@
 using System;
 using System.Reflection;
-using System.Threading.Tasks;
 using HarmonyLib;
-using SPT.Reflection.Patching;
+using SPTushonka.Reflection.Patching;
+using Task = Il2CppSystem.Threading.Tasks.Task;
 
 namespace Mortar.Patches
 {
